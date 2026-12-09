@@ -1,161 +1,161 @@
-import streamlit as st
-import os
-from groq import Groq
-from gtts import gTTS
-from dotenv import load_dotenv
-import tempfile
 import base64
+import logging
+import os
+from io import BytesIO
+
+import streamlit as st
+from dotenv import load_dotenv
+from groq import APIError, Groq
+from gtts import gTTS
+from gtts.tts import gTTSError
+
+st.set_page_config(page_title="Riva", page_icon="🎙", layout="centered")
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+api_key = os.getenv("GROQ_API_KEY")
+if not api_key:
+    st.error("Set GROQ_API_KEY in your Streamlit secrets or local .env file.")
+    st.stop()
+
+client = Groq(api_key=api_key)
 
 SYSTEM_PROMPT = """
-You are Riva, a friendly AI English speaking tutor.
-When the user speaks to you:
-1. If there are grammar mistakes, politely correct them
-2. Explain WHY it was wrong in simple words
-3. Give the correct sentence
-4. Then respond naturally
-5. Keep response short — max 3 to 4 sentences
-6. Always be encouraging and positive
-7. If English is correct, say "Great English!" and reply naturally
+You are Riva, a friendly AI English-speaking tutor.
+
+If the user's English contains a grammar mistake, politely correct it.
+Explain why in simple words, give the corrected sentence, and respond
+naturally. If their English is correct, say "Great English!" and reply
+naturally. Be encouraging and keep your response to 3 or 4 sentences.
 """
 
-# ── SESSION STATE ────────────────────────────────────────
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
-if "conversation" not in st.session_state:
-    st.session_state.conversation = []
 if "last_audio" not in st.session_state:
     st.session_state.last_audio = None
-if "last_text" not in st.session_state:
-    st.session_state.last_text = None
 if "audio_html" not in st.session_state:
     st.session_state.audio_html = None
+if "feedback" not in st.session_state:
+    st.session_state.feedback = None
 
-# ── FUNCTIONS ────────────────────────────────────────────
+
 def get_ai_response(user_text):
-    st.session_state.conversation.append({
-        "role": "user", "content": user_text
-    })
+    user_message = {"role": "user", "content": user_text}
     response = client.chat.completions.create(
         model="openai/gpt-oss-120b",
-        messages=[{"role": "system", "content": SYSTEM_PROMPT}] + st.session_state.conversation,
-        max_tokens=200,
-        temperature=0.7
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            *st.session_state.chat_history,
+            user_message,
+        ],
+        reasoning_effort="low",
+        max_completion_tokens=1024,
+        temperature=0.7,
     )
-    ai_reply = response.choices[0].message.content.strip()
-    st.session_state.conversation.append({
-        "role": "assistant", "content": ai_reply
-    })
-    return ai_reply
+    return (response.choices[0].message.content or "").strip()
+
 
 def transcribe_audio(audio_file):
     transcription = client.audio.transcriptions.create(
         file=audio_file,
         model="whisper-large-v3",
-        language="en"
+        language="en",
     )
     return transcription.text.strip()
 
-def text_to_speech(text):
-    tts = gTTS(text=text, lang='en')
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-    tts.save(tmp.name)
-    return tmp.name
 
-def get_audio_html(file_path):
-    with open(file_path, "rb") as f:
-        audio_bytes = f.read()
-    b64 = base64.b64encode(audio_bytes).decode()
-    # ⭐ autoplay=false stops the loop!
-    return f'<audio controls autoplay><source src="data:audio/mp3;base64,{b64}" type="audio/mp3"></audio>'
+def make_audio_player(text):
+    buffer = BytesIO()
+    gTTS(text=text, lang="en").write_to_fp(buffer)
+    encoded_audio = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return (
+        '<audio controls autoplay>'
+        f'<source src="data:audio/mpeg;base64,{encoded_audio}" type="audio/mpeg">'
+        "</audio>"
+    )
 
-# ── UI ───────────────────────────────────────────────────
-st.set_page_config(page_title="Riva", page_icon="🎙", layout="centered")
+
+def handle_message(user_text):
+    with st.spinner("Riva is thinking..."):
+        try:
+            ai_reply = get_ai_response(user_text)
+        except APIError as error:
+            logger.warning("Groq chat request failed: %s", type(error).__name__)
+            st.error("Riva couldn't get a reply. Please try again.")
+            return
+
+    if not ai_reply:
+        st.warning("Riva received an empty reply. Please try again.")
+        return
+
+    st.session_state.chat_history.extend([
+        {"role": "user", "content": user_text},
+        {"role": "assistant", "content": ai_reply},
+    ])
+
+    try:
+        st.session_state.audio_html = make_audio_player(ai_reply)
+    except gTTSError:
+        st.session_state.feedback = "The written reply is ready, but audio is unavailable."
+
+    st.rerun()
+
+
 st.title("🎙 Riva — AI English Tutor")
 st.caption("Speak or type — Riva corrects your grammar and replies!")
 st.divider()
 
-# ── CHAT DISPLAY ─────────────────────────────────────────
-for chat in st.session_state.chat_history:
-    if chat["role"] == "user":
-        st.chat_message("user").write(chat["content"])
-    else:
-        st.chat_message("assistant").write(chat["content"])
+for message in st.session_state.chat_history:
+    st.chat_message(message["role"]).write(message["content"])
 
-# ── PLAY AUDIO ONCE ──────────────────────────────────────
+if st.session_state.feedback:
+    st.warning(st.session_state.feedback)
+    st.session_state.feedback = None
+
 if st.session_state.audio_html:
     st.markdown(st.session_state.audio_html, unsafe_allow_html=True)
-    st.session_state.audio_html = None  # ⭐ clear after playing once
+    st.session_state.audio_html = None
 
 st.divider()
 
-# ── VOICE INPUT ──────────────────────────────────────────
-st.markdown("### 🎙 Speak to Riva:")
-audio = st.audio_input("🔴 Click to record — click again to stop")
+st.markdown("### 🎙 Speak to Riva")
+audio = st.audio_input("Click to record, then click again to stop")
 
-if audio:
-    audio_bytes = audio.read()
+if audio is not None:
+    audio_bytes = audio.getvalue()
 
-    # ⭐ Only process if NEW audio
     if audio_bytes != st.session_state.last_audio:
         st.session_state.last_audio = audio_bytes
 
-        with st.spinner("🔄 Transcribing your voice..."):
-            audio.seek(0)
-            user_text = transcribe_audio(audio)
-
-        if user_text:
-            st.session_state.chat_history.append({
-                "role": "user", "content": f"🎙 {user_text}"
-            })
-
-            with st.spinner("🧠 Riva is thinking..."):
-                ai_reply = get_ai_response(user_text)
-
-            st.session_state.chat_history.append({
-                "role": "assistant", "content": ai_reply
-            })
-
-            # Save audio html to session — plays once only
-            audio_path = text_to_speech(ai_reply)
-            st.session_state.audio_html = get_audio_html(audio_path)
-            st.rerun()
+        with st.spinner("Transcribing your voice..."):
+            try:
+                audio.seek(0)
+                transcript = transcribe_audio(audio)
+            except APIError as error:
+                logger.warning(
+                    "Groq transcription failed: %s", type(error).__name__
+                )
+                st.error("Riva couldn't transcribe the recording. Please record again.")
+            else:
+                if transcript:
+                    handle_message(transcript)
+                else:
+                    st.warning("Riva couldn't detect any speech. Please record again.")
 
 st.divider()
 
-# ── TEXT INPUT ───────────────────────────────────────────
-st.markdown("### ⌨️ Or type:")
+st.markdown("### ⌨️ Or type")
 user_input = st.chat_input("Type your message here...")
 
-if user_input:
-    # ⭐ Only process if NEW text
-    if user_input != st.session_state.last_text:
-        st.session_state.last_text = user_input
+if user_input and user_input.strip():
+    handle_message(user_input.strip())
 
-        st.session_state.chat_history.append({
-            "role": "user", "content": user_input
-        })
-
-        with st.spinner("🧠 Riva is thinking..."):
-            ai_reply = get_ai_response(user_input)
-
-        st.session_state.chat_history.append({
-            "role": "assistant", "content": ai_reply
-        })
-
-        audio_path = text_to_speech(ai_reply)
-        st.session_state.audio_html = get_audio_html(audio_path)
-        st.rerun()
-
-# ── CLEAR ────────────────────────────────────────────────
 st.divider()
+
 if st.button("🗑 Clear Chat", use_container_width=True):
     st.session_state.chat_history = []
-    st.session_state.conversation = []
-    st.session_state.last_audio = None
-    st.session_state.last_text = None
     st.session_state.audio_html = None
+    st.session_state.feedback = None
+    st.session_state.last_audio = audio.getvalue() if audio is not None else None
     st.rerun()
