@@ -40,7 +40,7 @@ def get_ai_response(user_text):
         "role": "user", "content": user_text
     })
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model="openai/gpt-oss-120b",
         messages=[{"role": "system", "content": SYSTEM_PROMPT}] + st.session_state.conversation,
         max_tokens=200,
         temperature=0.7
